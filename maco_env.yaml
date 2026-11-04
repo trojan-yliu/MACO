@@ -1,0 +1,21 @@
+# Environment for the MACO pipeline: prepare, marker search, the weight,
+# and Infomap binning. python-infomap imports as infomap.
+# Versions are pinned here. Packages installed from PyPI stay in the pip section.
+name: maco_env
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12.12
+  - pip=26.0.1
+  - pandas=3.0.0
+  - scipy=1.17.0
+  - fraggenescan=1.32
+  - hmmer=3.4
+  - perl=5.32.1
+  - python-infomap=2.16.0
+  - pip:
+      - numpy==1.26.4
+      - llvmlite==0.46.0
+      - numba==0.64.0
+      - pysam==0.23.0

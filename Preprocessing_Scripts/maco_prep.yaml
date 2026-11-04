@@ -1,0 +1,26 @@
+# Environment for raw_data_preprocessing.sh.
+# The script activates this environment itself. Create it once:
+#   conda env create -f Preprocessing_Scripts/maco_prep.yaml
+name: maco_prep
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  # Embedded FASTQ reader. gzip.BadGzipFile needs Python 3.8; 3.10 is the
+  # floor that current Flye builds accept.
+  - python >=3.10
+  # metaFlye. 2.9 adds --nano-hq. --meta, --plasmids, and --hifi-error
+  # are still accepted (Flye 2.9.6 keeps --plasmids and --hifi-error).
+  - flye >=2.9.1
+  # bbduk.sh, clumpify.sh, and resources/adapters.fa. The conda wrappers
+  # follow their symlink into opt/bbmap-*/, so ref=adapters resolves.
+  - bbmap >=39.01
+  # openjdk is required by bbmap; listed here so java is on PATH.
+  - openjdk >=11
+  # BWA itself. Do not install bwa-mem2: it has no `bwa mem -5SP`.
+  - bwa >=0.7.17
+  # samtools view -e (the HiFi rq filter) needs 1.10 or newer.
+  - samtools >=1.15
+  - gzip
+  - gawk
+  - coreutils
