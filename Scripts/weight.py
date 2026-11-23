@@ -2,39 +2,58 @@
 # -*- coding: utf-8 -*-
 """MACO contact weight.
 
-This module is the estimator. A counted, undirected Hi-C graph goes
-in, and two contact matrices come out. The degree-normalized contact
-is Z = n / sqrt(k_i k_j). Single-copy marker families add an exclusive
-one-hop charge C. Sequence composition is the positive cube of the
-canonical 136-d 4-mer cosine, placed on the scale of log Z - C.
-These terms combine as χ = -C + t*c. The weight is
-w = Z * exp(χ) when Z > 0 and χ > 0, and 0 otherwise.
+This module is the estimator in the Methods. A counted, undirected
+Hi-C graph goes in, and two contact lists come out.
 
-Parts:
+Degree. n_ij is the number of Hi-C read pairs that link contigs i
+and j. The degree k_i is the number of read pairs that link contig
+i to any other contig. The degree-normalized contact is
 
-    composition
-        Count the canonical 136-d 4-mer on the assembly. The z-score
-        mean is the contigs that carry a marker. The sd is every
-        contig. The edge score is the cosine of those z-scores.
+    Z_ij = n_ij / sqrt(k_i * k_j)
 
-    marker charge
-        Read the marker table as one row of copies per family. A
-        family charges a contact only through its exclusive one-hop
-        basin. An unmarked contig keeps a single argmax slot.
+and is 0 when no read pair links the two contigs. It is stored as
+z_sn and written to degree_normalized_contacts.npz.
 
-    scale
-        Cube the positive part of the 4-mer cosine. Center that cube
-        on edges with Z > 0, and scale it by sigma / sd(u). sigma is
-        1.4826 times the MAD of log Z - C. t is the larger of the
-        raw-count neighborhood cosine and 1 - exp(-max(Z, 0)).
+Markers. P is the one-step transition on Z. The share of the
+normalized contact of i that goes to j is P_ij. A marker found on
+fewer than two contigs is omitted. A marker-carrying contig is
+assigned to itself with probability 1. Any other contig is assigned
+to the marker-carrying contig that one step is most likely to
+reach, and keeps that probability. Ties keep the earlier contig.
+Two contigs conflict on a marker when both assignments land and
+the copies differ. The conflict probability is the product of the
+two assignment probabilities. C_ij, stored as coll, sums these
+probabilities over markers and is the expected number of conflicts.
+The marker-adjusted strength is Z_ij * exp(-C_ij).
 
-    weight
-        χ = -C + t*c. w = Z * exp(χ) when Z > 0 and χ > 0.
+Composition. A tetranucleotide and its reverse complement are one
+feature, which gives 136 features. Frequencies are centered on the
+contigs that carry any marker, including a marker found on one
+contig, and divided by the standard deviation over all contigs.
+Each contig vector is then scaled to unit length. s_ij is the
+cosine of the two vectors. The agreement is u_ij = max(s_ij, 0)^3.
+On the observed contacts, those with Z_ij > 0, u is centered at its
+mean and divided by its standard deviation, then multiplied by
+sigma. sigma = 1.4826 * MAD(ln Z_ij - C_ij). The constant 1.4826
+is 1 / Phi^{-1}(0.75), so sigma is the robust scale of the
+marker-adjusted strengths. The product is the composition exponent
+c_ij.
 
-    files
-        degree_normalized_contacts.npz stores Z.
-        final_contacts.npz stores w. Zero values are omitted.
-        Binning reads only the second file.
+Ligation support. The shared-partner support is the cosine of the
+raw-count profiles, with self-contacts omitted, so only third
+contigs enter the inner product. The direct support is
+1 - exp(-Z_ij), the Poisson probability that a count with mean
+Z_ij is positive. t_ij is the larger of the two supports.
+
+Weight. The final contact weight applies the composition factor to
+the marker-adjusted strength as far as the ligations support it,
+
+    w_ij = Z_ij * exp(-C_ij + t_ij * c_ij)
+
+when Z_ij > 0 and -C_ij + t_ij * c_ij > 0, and is 0 otherwise.
+A contact is retained only when the two sequence terms together
+raise Z_ij. w is written to final_contacts.npz. Binning reads only
+that file.
 """
 
 from __future__ import annotations
@@ -92,11 +111,11 @@ def write_apply_products(
     fit: MacoFit,
     log=None,
 ) -> None:
-    """Write the two user contact files.
+    """Write the two contact files from the Methods.
 
-    ``final_contacts.npz`` is the MACO weight ``w``.
-    ``degree_normalized_contacts.npz`` is ``n_ij / sqrt(k_i k_j)``,
-    the degree-normalized contact used for host preference.
+    ``final_contacts.npz`` is the final contact weight ``w``.
+    ``degree_normalized_contacts.npz`` is ``Z``, the
+    degree-normalized contact. Plasmid-host assignment reads ``Z``.
     """
     from utils import save_named_edges
 
@@ -175,11 +194,11 @@ CANON_MAP = np.ascontiguousarray(CANON_MAP, dtype=np.int32)
 
 
 if CANON_DIM != TNF_DIM:
-    raise RuntimeError(f"canonical 4mer dim {CANON_DIM} != {TNF_DIM}")
+    raise RuntimeError(f"tetramer feature count {CANON_DIM} != {TNF_DIM}")
 
 
 def _count_all_numpy(codes, offs, mp, counts) -> None:
-    """Count canonical 4-mers. Newlines are already stripped."""
+    """Count the 136 tetramer features. Newlines are already stripped."""
     n = int(offs.size) - 1
     dim = int(counts.shape[1])
     mp32 = np.ascontiguousarray(mp, dtype=np.int32)
@@ -339,7 +358,11 @@ def tnf_edge_dots(T: np.ndarray, pairs_i, pairs_j) -> np.ndarray:
 
 
 def marker_mean_rows(n_nodes: int, copies_by_marker: Mapping[str, np.ndarray]) -> np.ndarray:
-    """Contigs that appear in the marker-copy table."""
+    """Contigs that carry any marker, including a marker found once.
+
+    These rows set the mean of each tetramer. Markers found on one
+    contig are included here and omitted from the conflict count.
+    """
     n = int(n_nodes)
     rows = np.zeros(n, dtype=bool)
     for idx in copies_by_marker.values():
@@ -355,13 +378,14 @@ def zscore_l2(
     counts: np.ndarray,
     mean_rows: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Feature z-score across N contigs, then L2 row normalize.
+    """Standardize the 136 tetramer frequencies, then scale each row.
 
-    The sd is the population sd of every row, taken around the mean of
-    every row. When ``mean_rows`` is set and nonempty, the subtracted
-    mean is those rows only. An empty mask uses every row. Empty count
-    rows keep frequency 0, enter the same z-score, and remain unit
-    vectors. No length cutoff and no cosine threshold.
+    Each feature is divided by its population standard deviation over
+    all contigs. When ``mean_rows`` is set and nonempty, the subtracted
+    mean is those contigs only, the contigs that carry a marker. An
+    empty mask uses every contig. A contig with no tetramer keeps
+    frequency 0, enters the same standardization, and is scaled to
+    unit length. No length cutoff and no cosine threshold.
     """
     C = np.asarray(counts, dtype=np.float64)
     tot = C.sum(axis=1, keepdims=True)
@@ -471,10 +495,10 @@ def load_canonical_4mer(
     fasta: Path | str,
     mean_rows: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, object]]:
-    """Return ``T`` with shape ``(N, 136)`` aligned to ``contig_names``.
+    """Return the unit tetramer vectors, shape ``(N, 136)``.
 
-    ``mean_rows`` selects the contigs whose 4-mer frequencies set the
-    z-score mean. The sd stays the sd of every contig.
+    ``mean_rows`` selects the contigs that set the mean of each
+    tetramer. The standard deviation is taken over every contig.
     """
     _ensure_kernels()
     t0 = time.perf_counter()
@@ -754,7 +778,7 @@ _MAD_TO_SIGMA = 1.4826
 
 
 def _robust_sigma(x: np.ndarray) -> float:
-    """Gaussian-consistent median absolute deviation. Zero when the center is tied."""
+    """Robust scale, MAD / Phi^{-1}(0.75). Zero when the center is tied."""
     v = np.asarray(x, dtype=np.float64).ravel()
     v = v[np.isfinite(v)]
     if v.size == 0:
@@ -781,12 +805,15 @@ def _channel_moments(channel: np.ndarray, mask: np.ndarray):
 
 
 def canonical_cube(s: np.ndarray, coll: np.ndarray, z_sn: np.ndarray):
-    """Positive-part cube of an edge cosine, scaled on edges with ``Z > 0``.
+    """Composition exponent on the observed contacts.
 
-    ``u = max(s, 0)^3``. The mean and population sd of ``u``, and
-    ``sigma = 1.4826 * MAD(log Z - C)``, are taken on those edges.
-    ``c = (sigma / sd) * (u - mean)``. A tied cube or a tied log-weight
-    scale returns ``c = 0``.
+    ``s`` is the tetramer cosine. The agreement is ``u = max(s, 0)^3``.
+    ``coll`` is the expected number of marker conflicts, ``C``. The
+    mean and population standard deviation of ``u``, and
+    ``sigma = 1.4826 * MAD(ln Z - C)``, are taken where ``Z > 0``.
+    ``ln Z - C`` is the logarithm of the marker-adjusted strength.
+    ``c = (sigma / sd) * (u - mean)``. A tied agreement or a tied
+    log-strength scale returns ``c = 0``.
     """
     s = np.asarray(s, dtype=np.float64).ravel()
     z = np.asarray(z_sn, dtype=np.float64).ravel()
@@ -834,11 +861,12 @@ def canonical_cube(s: np.ndarray, coll: np.ndarray, z_sn: np.ndarray):
 
 
 def profile_cosine(n, ii, jj, raw):
-    """Clipped cosine of raw-count neighborhoods.
+    """Shared-partner support, the cosine of the raw-count profiles.
 
-    Self-loops are removed. The partner edge stays, so the inner product
-    contains ``n_ij ** 2`` plus the shared-neighbor sum. A zero row norm
-    is treated as 1, and the cosine is clipped to ``[0, 1]``.
+    Self-contacts are removed. The direct count then sits where the
+    other profile is zero, so only third contigs enter the inner
+    product. A zero profile has support 0. The cosine is clipped to
+    ``[0, 1]``.
     """
     ii = np.asarray(ii, np.int32)
     jj = np.asarray(jj, np.int32)
@@ -868,11 +896,15 @@ def unified_weight(
     coll,
     c,
 ):
-    """Published weight, one value per input edge.
+    """Final contact weight, one value per input edge.
 
-    ``c`` is the centered cube from ``canonical_cube``. ``rho`` is
-    ``profile_cosine``. The exponential is capped at 700 only so the
-    result stays inside float64; that cap is not a term of the estimator.
+    ``c`` is the composition exponent from ``canonical_cube``. The
+    shared-partner support is ``profile_cosine``, and the direct
+    support is ``1 - exp(-Z)``. ``t`` is the larger of the two. The
+    weight is ``Z * exp(-C + t*c)`` when ``Z > 0`` and the exponent
+    is positive, and 0 otherwise. The exponential is capped at 700
+    only so the result stays inside float64. That cap is not part of
+    the estimator.
     """
     ii = np.asarray(pairs_i, np.int32)
     jj = np.asarray(pairs_j, np.int32)
@@ -881,12 +913,12 @@ def unified_weight(
     coll = np.maximum(np.asarray(coll, np.float64), 0.0)
     c = np.asarray(c, np.float64)
     rho = profile_cosine(int(n), ii, jj, raw)
-    vis = 1.0 - np.exp(-np.maximum(z_sn, 0.0))
-    t = np.maximum(rho, vis)
-    chi = -coll + t * c
+    direct = 1.0 - np.exp(-np.maximum(z_sn, 0.0))
+    t = np.maximum(rho, direct)
+    exponent = -coll + t * c
     # 700 keeps exp inside float64. It is not a model threshold.
-    gain = np.exp(np.minimum(chi, 700.0))
-    base = np.where((z_sn > 0.0) & (chi > 0.0), z_sn * gain, 0.0)
+    gain = np.exp(np.minimum(exponent, 700.0))
+    base = np.where((z_sn > 0.0) & (exponent > 0.0), z_sn * gain, 0.0)
     base = np.where(np.isfinite(base) & (base > 0.0), base, 0.0)
     return base
 
@@ -895,7 +927,7 @@ EPS = 1e-12
 EDGE_CHUNK = 131072
 _NUMBA_COLL = None
 _SCATTER_ARGMAX = None
-_ADD_EXCL_COLL = None
+_ADD_CONFLICT = None
 
 
 @dataclass
@@ -917,13 +949,13 @@ def _as_f64(x) -> np.ndarray:
     return np.ascontiguousarray(x, dtype=np.float64).ravel()
 
 
-def symmetric_degree_vis(
+def degree_normalized(
     n_nodes: int,
     pairs_i,
     pairs_j,
     n_unique,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """One-shot SN visibility. Returns ``(k, Z_SN)`` on the input edge list."""
+    """Degree and degree-normalized contact. Returns ``(k, Z)``."""
     i = _as_i32(pairs_i)
     j = _as_i32(pairs_j)
     n = np.clip(_as_f64(n_unique), 0.0, None)
@@ -945,13 +977,17 @@ def symmetric_degree_vis(
     return k, z_sn
 
 
-def sn_row_stochastic(
+def one_step_transition(
     n_nodes: int,
     pairs_i,
     pairs_j,
     z_sn,
 ) -> Tuple[sp.csc_matrix, np.ndarray]:
-    """``P = D^{-1} A`` with ``A`` the undirected SN-weighted adjacency."""
+    """One-step transition ``P`` on the degree-normalized contacts.
+
+    ``P_ij`` is the share of the normalized contact of ``i`` that goes
+    to ``j``. Returns ``P`` and the row sum of ``Z``.
+    """
     i = _as_i32(pairs_i)
     j = _as_i32(pairs_j)
     z = _as_f64(z_sn)
@@ -974,7 +1010,7 @@ def sn_row_stochastic(
     return p, deg
 
 
-def _coll_inner_numpy(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.ndarray) -> np.ndarray:
+def _conflict_rows_numpy(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.ndarray) -> np.ndarray:
     out = np.empty(src.size, dtype=np.float64)
     for s in range(0, src.size, EDGE_CHUNK):
         e = min(src.size, s + EDGE_CHUNK)
@@ -985,8 +1021,8 @@ def _coll_inner_numpy(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.
     return out
 
 
-def _coll_inner(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.ndarray) -> np.ndarray:
-    """``mass_i mass_j - <Q_i, Q_j>`` on a subset of edges."""
+def _conflict_rows(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.ndarray) -> np.ndarray:
+    """Conflict probability ``m_i m_j - <q_i, q_j>`` on a subset of edges."""
     global _NUMBA_COLL
     q = np.ascontiguousarray(q, dtype=np.float64)
     mass = np.ascontiguousarray(mass, dtype=np.float64)
@@ -995,7 +1031,7 @@ def _coll_inner(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.ndarra
     if src.size == 0:
         return np.empty(0, dtype=np.float64)
     if _NUMBA_COLL is False:
-        return _coll_inner_numpy(q, mass, src, tgt)
+        return _conflict_rows_numpy(q, mass, src, tgt)
     if _NUMBA_COLL is None:
         try:
             from numba import njit, prange
@@ -1017,7 +1053,7 @@ def _coll_inner(q: np.ndarray, mass: np.ndarray, src: np.ndarray, tgt: np.ndarra
             _NUMBA_COLL = _inner
         except Exception:
             _NUMBA_COLL = False
-            return _coll_inner_numpy(q, mass, src, tgt)
+            return _conflict_rows_numpy(q, mass, src, tgt)
     return _NUMBA_COLL(q, mass, src, tgt)
 
 
@@ -1025,7 +1061,11 @@ def load_marker_copies(
     path: Path | str,
     contig_names: Sequence[str],
 ) -> Dict[str, np.ndarray]:
-    """``marker_id -> unique contig indices`` (K>=1; caller skips K<2)."""
+    """``marker_id -> unique contig indices``.
+
+    A marker found on one contig is kept, because those contigs enter
+    the tetramer mean. The conflict count omits it.
+    """
     path = Path(path)
     if not path.is_file():
         raise MacoError(f"marker table not found: {path}")
@@ -1085,13 +1125,15 @@ def load_marker_copies(
 
 
 
-def _exclusive_q_from_pc(pc: np.ndarray, copy_idx: np.ndarray) -> np.ndarray:
-    """Exclusive 1-hop copy basins from ``PC = P C``.
+def _assign_marker_copy(pc: np.ndarray, copy_idx: np.ndarray) -> np.ndarray:
+    """Assign each contig to one copy of a marker.
 
-    Copy rows ``S = {i : C_{i·} ≠ 0}`` stay one-hot ``C``. Unmarked rows
-    keep only the strongest slot of ``PC`` (argmax; no temperature, no λ).
-    ``χ`` is still ``m_i m_j - <Q_i, Q_j>`` on this ``Q``.
-    Dense reference for self-check. Production uses the sparse scatter.
+    ``pc`` holds the one-step probabilities from each contig to the
+    marker-carrying contigs. A marker-carrying contig is assigned to
+    itself with probability 1. Any other contig keeps only the copy
+    it is most likely to reach, and that probability. Ties keep the
+    earlier copy. Dense reference for the self-check. Production uses
+    the sparse scatter.
     """
     q = np.array(pc, dtype=np.float64, copy=True)
     n = int(q.shape[0])
@@ -1111,7 +1153,7 @@ def _exclusive_q_from_pc(pc: np.ndarray, copy_idx: np.ndarray) -> np.ndarray:
     return q
 
 
-def _bind_basin_kernels():
+def _bind_conflict_kernels():
     from numba import njit, prange
 
     @njit(cache=True)
@@ -1136,7 +1178,7 @@ def _bind_basin_kernels():
                     mass[i] = v
 
     @njit(parallel=True, cache=True)
-    def _add_coll(ei, ej, slot, mass, out):
+    def _add_conflict(ei, ej, slot, mass, out):
         n_e = ei.shape[0]
         for e in prange(n_e):
             a = ei[e]
@@ -1146,15 +1188,15 @@ def _bind_basin_kernels():
             if sa >= 0 and sb >= 0 and sa != sb:
                 out[e] += mass[a] * mass[b]
 
-    return _scatter_argmax, _add_coll
+    return _scatter_argmax, _add_conflict
 
 
-def _ensure_basin_kernels() -> None:
-    global _SCATTER_ARGMAX, _ADD_EXCL_COLL
+def _ensure_conflict_kernels() -> None:
+    global _SCATTER_ARGMAX, _ADD_CONFLICT
     if _SCATTER_ARGMAX is not None:
         return
     try:
-        scatter, add_coll = _bind_basin_kernels()
+        scatter, add_conflict = _bind_conflict_kernels()
         rows = np.array([1], dtype=np.int32)
         cols = np.array([0], dtype=np.int32)
         data = np.array([0.5], dtype=np.float64)
@@ -1165,12 +1207,12 @@ def _ensure_basin_kernels() -> None:
         ei = np.array([0], dtype=np.int32)
         ej = np.array([1], dtype=np.int32)
         out = np.zeros(1, dtype=np.float64)
-        add_coll(ei, ej, slot, mass, out)
+        add_conflict(ei, ej, slot, mass, out)
         _SCATTER_ARGMAX = scatter
-        _ADD_EXCL_COLL = add_coll
+        _ADD_CONFLICT = add_conflict
     except Exception:
         _SCATTER_ARGMAX = False
-        _ADD_EXCL_COLL = False
+        _ADD_CONFLICT = False
 
 
 def _scatter_argmax_numpy(rows, cols, data, is_copy, slot, mass) -> None:
@@ -1191,7 +1233,7 @@ def _scatter_argmax_numpy(rows, cols, data, is_copy, slot, mass) -> None:
             mass[i] = v
 
 
-def _add_coll_numpy(ei, ej, slot, mass, out) -> None:
+def _add_conflict_numpy(ei, ej, slot, mass, out) -> None:
     si = slot[ei]
     sj = slot[ej]
     hit = (si >= 0) & (sj >= 0) & (si != sj)
@@ -1199,14 +1241,14 @@ def _add_coll_numpy(ei, ej, slot, mass, out) -> None:
         out[hit] += mass[ei[hit]] * mass[ej[hit]]
 
 
-def _fill_exclusive_slots(
+def _assign_one_marker(
     p_csc: sp.csc_matrix,
     idx: np.ndarray,
     slot: np.ndarray,
     mass: np.ndarray,
     is_copy: np.ndarray,
 ) -> int:
-    """Write exclusive slot/mass for one marker. Returns ``nnz(PC)``."""
+    """Assign contigs for one marker. Returns the nonzero count of ``PC``."""
     slot.fill(-1)
     mass.fill(0.0)
     is_copy.fill(0)
@@ -1231,19 +1273,22 @@ def _fill_exclusive_slots(
     return nnz
 
 
-def basin_collision(
+def expected_conflicts(
     p_csc: sp.csc_matrix,
     copies_by_marker: Mapping[str, np.ndarray],
     pairs_i,
     pairs_j,
     log=None,
 ) -> Tuple[np.ndarray, Dict[str, object]]:
-    """Sum over markers of ``||Q_i||_1 ||Q_j||_1 - <Q_i, Q_j>``.
+    """Expected number of marker conflicts on each contact.
 
-    ``Q`` is exclusive 1-hop: copy rows stay ``C``; unmarked nodes inherit
-    only ``argmax(PC)``. After that, each row is 1-sparse, so ``χ`` is
-    ``m_i m_j`` on different slots and 0 on the same slot. Never materializes
-    a dense ``N x K`` basin matrix.
+    For one marker, a marker-carrying contig is assigned to itself and
+    any other contig is assigned to the copy one step is most likely
+    to reach. Two contigs conflict when both assignments land and the
+    copies differ, with probability equal to the product of the two
+    assignment probabilities. The return value sums that probability
+    over markers found on at least two contigs. It does not build a
+    dense assignment matrix.
     """
     i = _as_i32(pairs_i)
     j = _as_i32(pairs_j)
@@ -1270,17 +1315,17 @@ def basin_collision(
     n_pc_nnz = 0
     t0 = time.perf_counter()
     last_log = t0
-    _ensure_basin_kernels()
+    _ensure_conflict_kernels()
     backend = "numba" if _SCATTER_ARGMAX else "numpy"
     for m_i, idx in enumerate(prepared, start=1):
-        n_pc_nnz += _fill_exclusive_slots(p_csc, idx, slot, mass, is_copy)
-        if _ADD_EXCL_COLL:
-            _ADD_EXCL_COLL(i, j, slot, mass, coll)
+        n_pc_nnz += _assign_one_marker(p_csc, idx, slot, mass, is_copy)
+        if _ADD_CONFLICT:
+            _ADD_CONFLICT(i, j, slot, mass, coll)
         else:
-            _add_coll_numpy(i, j, slot, mass, coll)
+            _add_conflict_numpy(i, j, slot, mass, coll)
         now = time.perf_counter()
         if log and n_multi >= 40 and m_i < n_multi and (now - last_log) >= 30.0:
-            log_field("Families scored", f"{fmt_int(m_i)} / {fmt_int(n_multi)}")
+            log_field("Markers scored", f"{fmt_int(m_i)} / {fmt_int(n_multi)}")
             last_log = now
     dt = time.perf_counter() - t0
     coll = np.maximum(coll, 0.0)
@@ -1293,10 +1338,10 @@ def basin_collision(
         "frac_edges_coll_pos": float(n_pos / n_edges) if n_edges else 0.0,
         "coll_mean": float(coll.mean()) if n_edges else 0.0,
         "coll_mean_pos": float(coll[coll > 0.0].mean()) if n_pos else 0.0,
-        "basin_seconds": float(dt),
+        "conflict_seconds": float(dt),
         "n_pc_nnz": int(n_pc_nnz),
         "max_k": int(max_k),
-        "q_rule": "exclusive_argmax",
+        "q_rule": "one_step_argmax",
         "q_backend": backend,
     }
     return coll, stats
@@ -1313,17 +1358,17 @@ def maco_score(
     seed: int = 42,
     log=None,
 ) -> MacoResult:
-    """MACO edge weight.
+    """Final contact weight on one counted graph.
 
-    ``T`` is the full-length canonical 136-d 4-mer map. The positive-part
-    cube of ``<T_i, T_j>`` is scaled by ``canonical_cube``, and
-    ``unified_weight`` writes ``w``.
+    ``T`` holds the unit tetramer vectors. ``canonical_cube`` turns
+    their cosine into the composition exponent, and ``unified_weight``
+    writes ``w``.
     """
     _ = seed
     t0 = time.perf_counter()
-    k, z_sn = symmetric_degree_vis(n_nodes, pairs_i, pairs_j, n_unique)
-    p_csc, _deg = sn_row_stochastic(n_nodes, pairs_i, pairs_j, z_sn)
-    coll, bstats = basin_collision(
+    k, z_sn = degree_normalized(n_nodes, pairs_i, pairs_j, n_unique)
+    p_csc, _deg = one_step_transition(n_nodes, pairs_i, pairs_j, z_sn)
+    coll, bstats = expected_conflicts(
         p_csc, copies_by_marker, pairs_i, pairs_j, log=log,
     )
     mapped = np.ascontiguousarray(T, dtype=np.float32)
@@ -1352,36 +1397,36 @@ def maco_score(
         "sd_u": float(u_sd),
         "beta": float(beta),
         "sigma": float(sigma),
-        "composition": "canonical4_cube",
+        "composition": "agreement_cube",
         "tnf": True,
         "n_isolated": int(np.count_nonzero(k <= 0.0)),
         "seconds": float(time.perf_counter() - t0),
         "engine": ENGINE_MACO,
         "recipe": (
-            "w = Z * exp(χ) when Z > 0 and χ > 0"
+            "w = Z * exp(-C + t*c) when Z > 0 and -C + t*c > 0"
         ),
         "unified": True,
     })
     if log:
-        charged = int(bstats.get("n_edges_coll_pos", 0))
+        n_conflict = int(bstats.get("n_edges_coll_pos", 0))
         log_title("Normalization")
-        log_field("Degree normalization", "Z = n / sqrt(k_i k_j)")
-        log_field("Marker basins", "exclusive one-hop charge")
+        log_field("Degree-normalized contact", "Z = n / sqrt(k_i k_j)")
+        log_field("Marker term", "expected number of conflicts")
         log_field(
-            "Families in the charge",
+            "Markers on two or more contigs",
             f"{fmt_int(bstats.get('n_markers_multi', 0))} / {fmt_int(bstats.get('n_markers', 0))}",
         )
-        log_field("Marker copies", fmt_int(bstats.get("n_copies_multi", 0)))
-        log_field("Charged contacts", f"{fmt_int(charged)} / {fmt_int(n_contact)}")
-        log_field("Mean charge", fmt_real(float(bstats.get("coll_mean", 0.0))))
-        log_field("Composition", "positive cube of the 4-mer cosine")
-        log_field("Mean of u", fmt_real(mean_u))
-        log_field("sd(u)", fmt_real(u_sd))
+        log_field("Marker-carrying contigs", fmt_int(bstats.get("n_copies_multi", 0)))
+        log_field("Contacts with a conflict", f"{fmt_int(n_conflict)} / {fmt_int(n_contact)}")
+        log_field("Mean expected conflicts", fmt_real(float(bstats.get("coll_mean", 0.0))))
+        log_field("Agreement", "positive cube of the tetramer cosine")
+        log_field("Mean agreement", fmt_real(mean_u))
+        log_field("sd of agreement", fmt_real(u_sd))
         log_field("sigma", fmt_real(sigma))
-        log_field("sigma / sd(u)", fmt_real(beta))
-        log_field("χ", "-C + t*c")
-        log_field("Weight", "w = Z * exp(χ), on Z > 0 and χ > 0")
-        log_field("Positive contacts", f"{fmt_int(n_pos)} / {fmt_int(n_contact)}")
+        log_field("sigma / sd of agreement", fmt_real(beta))
+        log_field("Ligation support", "larger of shared-partner and direct support")
+        log_field("Final weight", "Z * exp(-C + t*c) when the exponent is positive")
+        log_field("Retained contacts", f"{fmt_int(n_pos)} / {fmt_int(n_contact)}")
         log_field("Sum of w", fmt_real(float(z.sum())))
     return MacoResult(
         z=np.ascontiguousarray(z, dtype=np.float64),
@@ -1537,7 +1582,7 @@ def resolve_marker_path(
     )
 
 
-def _dense_collision(p_dense: np.ndarray, copies: Sequence[np.ndarray], ei, ej) -> np.ndarray:
+def _expected_conflicts_dense(p_dense: np.ndarray, copies: Sequence[np.ndarray], ei, ej) -> np.ndarray:
     """Reference ``coll`` for self-check (small N)."""
     n = p_dense.shape[0]
     coll = np.zeros(ei.size, dtype=np.float64)
@@ -1548,7 +1593,7 @@ def _dense_collision(p_dense: np.ndarray, copies: Sequence[np.ndarray], ei, ej) 
         k_m = int(idx.size)
         c = np.zeros((n, k_m), dtype=np.float64)
         c[idx, np.arange(k_m)] = 1.0
-        q = _exclusive_q_from_pc(p_dense @ c, idx)
+        q = _assign_marker_copy(p_dense @ c, idx)
         s = q.sum(axis=1)
         coll += s[ei] * s[ej] - np.sum(q[ei] * q[ej], axis=1, dtype=np.float64)
     return np.maximum(coll, 0.0)
@@ -1556,39 +1601,38 @@ def _dense_collision(p_dense: np.ndarray, copies: Sequence[np.ndarray], ei, ej) 
 
 def self_check() -> None:
     """Algebraic identities on tiny graphs. Raises on mismatch."""
-    # Two-node: k_i = n, Z_SN = 1.
-    k, z = symmetric_degree_vis(2, [0], [1], [4.0])
+    # Two contigs linked only to each other have k_i = n and Z = 1.
+    k, z = degree_normalized(2, [0], [1], [4.0])
     if abs(float(k[0]) - 4.0) > 1e-12 or abs(float(k[1]) - 4.0) > 1e-12:
         raise AssertionError(f"two-node k {k}")
     if abs(float(z[0]) - 1.0) > 1e-12:
-        raise AssertionError(f"two-node Z_SN {z[0]}")
+        raise AssertionError(f"two-node Z {z[0]}")
 
-    # Copies 0 and 2 cannot-link; 0-1 stays same-slot; 1-3 is a 1-hop
-    # chimeric bridge (fragment 1 attaches to copy 0, fragment 3 to
-    # copy 2). Exclusive argmax still collides that bridge. Edges: 0-1,
-    # 2-3, 1-3.
+    # Copies 0 and 2. Contigs 0 and 1 are assigned to copy 0, and
+    # contigs 2 and 3 to copy 2, so contact 1-3 is a conflict.
+    # Edges are 0-1, 2-3 and 1-3.
     i = np.array([0, 2, 1], dtype=np.int32)
     j = np.array([1, 3, 3], dtype=np.int32)
     n = np.array([2.0, 2.0, 1.0], dtype=np.float64)
     copies = {"recA": np.array([0, 2], dtype=np.int32)}
     res = maco_score(4, i, j, n, copies, T=np.ones((4, TNF_DIM), dtype=np.float32))
-    p, _ = sn_row_stochastic(4, i, j, res.z_sn)
-    ref = _dense_collision(p.toarray(), [copies["recA"]], i, j)
+    p, _ = one_step_transition(4, i, j, res.z_sn)
+    ref = _expected_conflicts_dense(p.toarray(), [copies["recA"]], i, j)
     if np.max(np.abs(res.coll - ref)) > 1e-10:
-        raise AssertionError("basin collision mismatches dense exclusive Q")
-    # Same-slot 0-1: both mass only in column 0.
+        raise AssertionError("sparse conflicts disagree with the dense assignment")
+    # Contigs 0 and 1 are assigned to the same copy.
     if float(res.coll[0]) > 1e-10:
-        raise AssertionError(f"same-slot 0-1 should not collide, got {res.coll[0]}")
+        raise AssertionError(f"same-copy 0-1 should not conflict, got {res.coll[0]}")
     if float(res.coll[1]) > 1e-10:
-        raise AssertionError(f"same-slot 2-3 should not collide, got {res.coll[1]}")
-    # 1-hop chimeric 1-3.
+        raise AssertionError(f"same-copy 2-3 should not conflict, got {res.coll[1]}")
+    # Contact 1-3 joins two different copies.
     if float(res.coll[2]) <= 0.0:
-        raise AssertionError("1-hop copy-neighbor edge must collide")
+        raise AssertionError("a contact between two copies must conflict")
     if float(res.z[2]) >= float(res.z_sn[2]):
-        raise AssertionError("collision must strictly downweight that edge")
+        raise AssertionError("a conflict must lower that contact")
 
-    # Mixed 1-hop: fragment 1 ligates to copies 0 and 2 with n=3 vs n=1.
-    # Exclusive Q keeps only the stronger slot (column 0).
+    # Contig 1 contacts copy 0 with n=3 and copy 2 with n=1.
+    # The one-step assignment keeps only the stronger copy.
     i_mix = np.array([0, 1], dtype=np.int32)
     j_mix = np.array([1, 2], dtype=np.int32)
     n_mix = np.array([3.0, 1.0], dtype=np.float64)
@@ -1596,18 +1640,18 @@ def self_check() -> None:
     res_mix = maco_score(
         3, i_mix, j_mix, n_mix, copies_mix, T=np.ones((3, TNF_DIM), dtype=np.float32),
     )
-    p_mix, _ = sn_row_stochastic(3, i_mix, j_mix, res_mix.z_sn)
-    q_mix = _exclusive_q_from_pc(
+    p_mix, _ = one_step_transition(3, i_mix, j_mix, res_mix.z_sn)
+    q_mix = _assign_marker_copy(
         p_mix.toarray()[:, copies_mix["recA"]], copies_mix["recA"],
     )
     if int(np.count_nonzero(q_mix[1] > 0.0)) != 1:
-        raise AssertionError("unmarked node must inherit one slot")
+        raise AssertionError("a contig without the marker must keep one copy")
     if int(np.argmax(q_mix[1])) != 0:
-        raise AssertionError("argmax must pick the stronger neighbor copy")
+        raise AssertionError("the assignment must keep the stronger copy")
     if abs(float(q_mix[0, 0]) - 1.0) > 1e-12 or abs(float(q_mix[0, 1])) > 1e-12:
-        raise AssertionError("copy row must stay one-hot")
+        raise AssertionError("a marker-carrying contig is assigned to itself")
     if abs(float(q_mix[2, 1]) - 1.0) > 1e-12 or abs(float(q_mix[2, 0])) > 1e-12:
-        raise AssertionError("copy row must stay one-hot")
+        raise AssertionError("a marker-carrying contig is assigned to itself")
 
     # Random graph: fast path vs dense.
     rng = np.random.default_rng(0)
@@ -1619,20 +1663,20 @@ def self_check() -> None:
     if src.size < 8:
         raise AssertionError("random graph too small")
     w = rng.integers(1, 6, size=src.size).astype(np.float64)
-    k_r, z_sn = symmetric_degree_vis(n_nodes, src, tgt, w)
-    p, _ = sn_row_stochastic(n_nodes, src, tgt, z_sn)
+    k_r, z_sn = degree_normalized(n_nodes, src, tgt, w)
+    p, _ = one_step_transition(n_nodes, src, tgt, z_sn)
     copies_r = {
         "m0": np.array([0, 3, 7], dtype=np.int32),
         "m1": np.array([2, 11], dtype=np.int32),
     }
-    coll_fast, _ = basin_collision(p, copies_r, src, tgt)
-    coll_ref = _dense_collision(p.toarray(), list(copies_r.values()), src, tgt)
+    coll_fast, _ = expected_conflicts(p, copies_r, src, tgt)
+    coll_ref = _expected_conflicts_dense(p.toarray(), list(copies_r.values()), src, tgt)
     err = float(np.max(np.abs(coll_fast - coll_ref)))
     if err > 1e-9:
-        raise AssertionError(f"random-graph collision err={err}")
+        raise AssertionError(f"random-graph conflict err={err}")
     _ = k_r
 
-    # Large-K marker: sparse exclusive must match dense exclusive.
+    # A marker on many contigs: the sparse sum must match the dense sum.
     rng2 = np.random.default_rng(2)
     n_big = 160
     src_b = rng2.integers(0, n_big, size=900, dtype=np.int32)
@@ -1642,17 +1686,17 @@ def self_check() -> None:
     if src_b.size < 40:
         raise AssertionError("large-K graph too small")
     w_b = rng2.integers(1, 8, size=src_b.size).astype(np.float64)
-    _, z_sn_b = symmetric_degree_vis(n_big, src_b, tgt_b, w_b)
-    p_b, _ = sn_row_stochastic(n_big, src_b, tgt_b, z_sn_b)
+    _, z_sn_b = degree_normalized(n_big, src_b, tgt_b, w_b)
+    p_b, _ = one_step_transition(n_big, src_b, tgt_b, z_sn_b)
     copies_b = {
         "wide": np.arange(0, 48, dtype=np.int32),
         "pair": np.array([50, 90, 120], dtype=np.int32),
     }
-    coll_b, st_b = basin_collision(p_b, copies_b, src_b, tgt_b)
-    coll_b_ref = _dense_collision(p_b.toarray(), list(copies_b.values()), src_b, tgt_b)
+    coll_b, st_b = expected_conflicts(p_b, copies_b, src_b, tgt_b)
+    coll_b_ref = _expected_conflicts_dense(p_b.toarray(), list(copies_b.values()), src_b, tgt_b)
     err_b = float(np.max(np.abs(coll_b - coll_b_ref)))
     if err_b > 1e-8:
-        raise AssertionError(f"large-K exclusive collision err={err_b}")
+        raise AssertionError(f"large-marker conflict err={err_b}")
     if st_b.get("max_k") != 48:
         raise AssertionError(f"max_k {st_b.get('max_k')}")
 
@@ -1663,32 +1707,32 @@ def self_check() -> None:
     keep_w = src_w < tgt_w
     src_w, tgt_w = src_w[keep_w], tgt_w[keep_w]
     w_w = rng2.integers(1, 5, size=src_w.size).astype(np.float64)
-    _, z_sn_w = symmetric_degree_vis(n_w, src_w, tgt_w, w_w)
-    p_w, _ = sn_row_stochastic(n_w, src_w, tgt_w, z_sn_w)
+    _, z_sn_w = degree_normalized(n_w, src_w, tgt_w, w_w)
+    p_w, _ = one_step_transition(n_w, src_w, tgt_w, z_sn_w)
     copies_w = {f"m{t}": rng2.choice(n_w, size=18, replace=False).astype(np.int32) for t in range(12)}
-    coll_w1, _ = basin_collision(p_w, copies_w, src_w, tgt_w)
-    coll_w2, _ = basin_collision(p_w, copies_w, src_w, tgt_w)
+    coll_w1, _ = expected_conflicts(p_w, copies_w, src_w, tgt_w)
+    coll_w2, _ = expected_conflicts(p_w, copies_w, src_w, tgt_w)
     if float(np.max(np.abs(coll_w1 - coll_w2))) > 0.0:
-        raise AssertionError("sparse exclusive collision is not deterministic")
+        raise AssertionError("the conflict count is not deterministic")
     if float(np.min(coll_w1)) < -1e-12:
-        raise AssertionError("collision must be non-negative")
+        raise AssertionError("the expected number of conflicts must be non-negative")
 
-    _ensure_basin_kernels()
+    _ensure_conflict_kernels()
     slot_t = np.array([0, 1, 0, -1], dtype=np.int32)
     mass_t = np.array([1.0, 0.4, 0.2, 0.0], dtype=np.float64)
     ei_t = np.array([0, 0, 1], dtype=np.int32)
     ej_t = np.array([1, 2, 2], dtype=np.int32)
     out_n = np.zeros(3, dtype=np.float64)
-    _add_coll_numpy(ei_t, ej_t, slot_t, mass_t, out_n)
+    _add_conflict_numpy(ei_t, ej_t, slot_t, mass_t, out_n)
     if abs(float(out_n[0]) - 0.4) > 1e-12 or abs(float(out_n[1])) > 1e-12:
-        raise AssertionError(f"numpy exclusive χ {out_n}")
+        raise AssertionError(f"numpy conflict probability {out_n}")
     if abs(float(out_n[2]) - 0.08) > 1e-12:
-        raise AssertionError(f"numpy exclusive χ edge2 {out_n[2]}")
-    if _ADD_EXCL_COLL:
+        raise AssertionError(f"numpy conflict probability on edge 2 {out_n[2]}")
+    if _ADD_CONFLICT:
         out_b = np.zeros(3, dtype=np.float64)
-        _ADD_EXCL_COLL(ei_t, ej_t, slot_t, mass_t, out_b)
+        _ADD_CONFLICT(ei_t, ej_t, slot_t, mass_t, out_b)
         if float(np.max(np.abs(out_n - out_b))) > 1e-12:
-            raise AssertionError("numba/numpy exclusive χ disagree")
+            raise AssertionError("numba and numpy conflict probabilities disagree")
 
     import tempfile
 
@@ -1720,17 +1764,18 @@ def self_check() -> None:
             if not np.allclose(got, [0.5, 0.25]):
                 raise AssertionError(f"degree-normalized contacts {got}")
 
-    # Identical rows have cosine 1 and no contrast, so Z = Z_SN exp(-coll).
+    # Identical tetramer vectors have cosine 1. The agreement is then
+    # constant, the composition exponent is 0, and every contact is removed.
 
     T = np.zeros((4, TNF_DIM), dtype=np.float32)
     T[:, 0] = 1.0
     res_t = maco_score(4, i, j, n, copies, T=T)
     if np.max(np.abs(res_t.s_tnf - 1.0)) > 1e-5:
         raise AssertionError("identical T rows must have s=1")
-    if str(res_t.stats.get("composition")) != "canonical4_cube":
-        raise AssertionError(f"T must use the cube, got {res_t.stats.get('composition')}")
+    if str(res_t.stats.get("composition")) != "agreement_cube":
+        raise AssertionError(f"T must use the agreement cube, got {res_t.stats.get('composition')}")
     if np.any(res_t.z != 0.0):
-        raise AssertionError("a constant cube has no contrast, so chi<=0 and w=0")
+        raise AssertionError("constant agreement gives exponent <= 0, so w = 0")
     Tneg = np.zeros((3, TNF_DIM), dtype=np.float32)
     Tneg[0, 0] = 1.0
     Tneg[1, 0] = 1.0
@@ -1746,7 +1791,7 @@ def self_check() -> None:
     if abs(float(res_neg.s_tnf[1]) + 1.0) > 1e-5:
         raise AssertionError(f"negative cosine missing {res_neg.s_tnf}")
     if float(res_neg.z[0]) != 0.0 or float(res_neg.z[1]) != 0.0:
-        raise AssertionError("a tied log-weight scale stores w=0")
+        raise AssertionError("a tied strength scale stores w = 0")
     if infer_assembly_mode(mode="waste_water") != "sr":
         raise AssertionError("waste_water alias must be sr")
     ww_root = Path("/project2/fsun_106/yangyang/Metagenomics/waste_water/MACO")
@@ -1755,8 +1800,8 @@ def self_check() -> None:
     if infer_assembly_mode(mode="lr") != "lr":
         raise AssertionError("explicit --mode lr must stick")
 
-    # Z = 1, C = 0, c = 1, and no shared neighbor, so rho = 0.
-    # t = 1 - exp(-Z) and w = Z exp(t c).
+    # Z = 1, C = 0, c = 1, and no shared partner, so the shared-partner
+    # support is 0. Then t = 1 - exp(-Z) and w = Z exp(t c).
     w_pois = unified_weight(
         2,
         np.array([0], dtype=np.int32),
@@ -1766,9 +1811,9 @@ def self_check() -> None:
         np.array([0.0]),
         np.array([1.0]),
     )
-    vis = 1.0 - np.exp(-1.0)
-    if abs(float(w_pois[0]) - np.exp(vis)) > 1e-8:
-        raise AssertionError(f"Poisson witness weight {w_pois[0]}")
+    direct = 1.0 - np.exp(-1.0)
+    if abs(float(w_pois[0]) - np.exp(direct)) > 1e-8:
+        raise AssertionError(f"direct-support weight {w_pois[0]}")
     w_block = unified_weight(
         2,
         np.array([0], dtype=np.int32),
@@ -1779,7 +1824,7 @@ def self_check() -> None:
         np.array([0.0]),
     )
     if float(w_block[0]) != 0.0:
-        raise AssertionError("non-positive energy must be stored as 0")
+        raise AssertionError("a non-positive exponent must be stored as 0")
 
 
 

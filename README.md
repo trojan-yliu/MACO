@@ -2,7 +2,9 @@
   <img src="logo.png" alt="MACO" width="960">
 </p>
 
-MACO is a pipeline for long-read metagenomic Hi-C normalization. It normalizes contacts with single-copy markers and tetranucleotide composition.
+MACO is a pipeline for long-read metagenomic Hi-C normalization. It normalizes each contact with single-copy markers and tetranucleotide composition, as defined in the Methods of the MACO paper.
+
+The degree of a contig is the number of Hi-C read pairs that link it to any other contig. The degree-normalized contact is Z = n / sqrt(k_i k_j). A marker found on at least two contigs assigns every other contig to the marker-carrying contig that one step on Z is most likely to reach, and C is the expected number of conflicts. Tetranucleotide agreement is the positive cube of the cosine of the 136 tetramer features. The ligation support t is the larger of the shared-partner support and the direct support 1 - exp(-Z). The weight written for binning is w = Z * exp(-C + t*c) when Z > 0 and -C + t*c > 0, and 0 otherwise. The degree-normalized contact Z is written as well and is the contact used to assign plasmid hosts.
 
 Already have an assembly FASTA and a query-name-sorted Hi-C BAM? Continue at [Install MACO](#install-maco). If not, start from [Preprocess raw reads](#preprocess-raw-reads) and process the long reads and the Hi-C reads from the beginning.
 

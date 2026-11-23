@@ -1,6 +1,6 @@
 """Single-copy marker search for MACO.
 
-The marker charge needs one table: which contig carries which
+The marker term needs one table: which contig carries which
 family. This module builds that table from the assembly and does
 not score contacts. A hit is kept only when its contig is still in
 the contact graph, so the table and the weight see the same contigs.
@@ -9,19 +9,18 @@ Steps:
 
     genes
         FragGeneScan predicts proteins from the assembly
-        (run_FragGeneScan.pl, complete=0, train=complete). An
-        existing protein file is reused only when it was built
-        from the same assembly file.
+        (run_FragGeneScan.pl, complete=0, train=complete).
 
     families
         hmmsearch --cut_tc compares those proteins with
         Scripts/marker.hmm. The trusted cutoff is the one stored
-        in the HMM. An existing search is reused only when that
-        HMM file is unchanged as well.
+        in the HMM.
 
     table
         markers.tsv has two columns, marker_id and contig, one row
         per occurrence. norm writes it under --output/markers.
+        Gene predictions, HMM output, logs, and source.json are
+        removed once that table has been written.
 """
 
 from __future__ import annotations
@@ -194,6 +193,17 @@ def _run(cmd: list[str], stdout_path: Path, stderr_path: Path) -> None:
         )
 
 
+def _keep_marker_table(outdir: Path, table: Path) -> None:
+    """Remove every marker-search file except ``markers.tsv``."""
+    for path in outdir.iterdir():
+        if not path.is_file() or path.resolve() == table.resolve():
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise MacoError(f"cannot remove marker search file {path}: {exc}") from exc
+
+
 def search_markers(
     fasta: str | Path,
     graph: str | Path | None = None,
@@ -296,7 +306,7 @@ def search_markers(
 
     hits = marker_hits(hmmout, allowed)
     write_marker_table(table, hits)
-    write_marker_stamp(outdir, fasta, hmm, allowed)
+    _keep_marker_table(outdir, table)
     log_field("Families found", fmt_int(len(hits)))
     log_field("Table", table)
     return table

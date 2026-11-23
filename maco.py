@@ -2,15 +2,20 @@
 # -*- coding: utf-8 -*-
 """MACO: MArker- and COmposition-aware normalization of metagenomic Hi-C.
 
-MACO turns unique-mapped, undirected Hi-C counts into one positive
-weight for contig binning. The degree-normalized contact is
-Z = n / sqrt(k_i k_j). Single-copy marker families add an exclusive
-one-hop charge C. Sequence composition is the positive cube of the
-canonical 136-d 4-mer cosine, placed on the scale of log Z - C.
-These terms combine as χ = -C + t*c. The weight is
-w = Z * exp(χ) when Z > 0 and χ > 0, and 0 otherwise. The counted
-graph stays in memory. The degree-normalized contacts and the weight
-are the two files written by normalization.
+MACO turns unique-mapped, undirected Hi-C counts into one weight for
+contig binning. The degree of a contig is the number of read pairs
+that link it to any other contig, and the degree-normalized contact
+is Z = n / sqrt(k_i k_j). Single-copy markers then give the expected
+number of conflicts C. A marker-carrying contig is assigned to itself,
+and any other contig is assigned to the copy that one step on Z is
+most likely to reach. Tetranucleotide agreement is the positive cube
+of the cosine of the 136 tetramer vectors. The composition exponent
+c places that agreement on the robust scale of the marker-adjusted
+strengths. The ligation support t is the larger of the shared-partner
+support and the direct support 1 - exp(-Z). The weight is
+w = Z * exp(-C + t*c) when Z > 0 and -C + t*c > 0, and 0 otherwise.
+The counted graph stays in memory. The degree-normalized contacts and
+the weight are the two files written by normalization.
 
 Commands:
 
@@ -39,14 +44,14 @@ Commands:
 
     prepare
         Count the same graph and search the same markers as norm, then
-        write the graph to --output/graph.npz. The marker table records
-        the assembly and the contig set. A later norm uses that table
-        only for this graph. Use prepare only when the graph itself
-        should be kept. --output is required.
+        write the graph to --output/graph.npz and the marker table to
+        --output/markers/markers.tsv. A later norm uses that table for
+        this graph. Use prepare only when the graph itself should be
+        kept. --output is required.
 
     check
-        Check the canonical 4-mer and the contact weight on small
-        constructed cases. No BAM or assembly is required.
+        Check the 136 tetramer features and the contact weight on
+        small constructed cases. No BAM or assembly is required.
 
 Yangyang Liu (yliu9184@usc.edu)
 Department of Quantitative and Computational Biology
@@ -405,7 +410,7 @@ def _attach_prepared_markers(args: argparse.Namespace, graph: ContactGraph, mark
         return
     stamp = read_marker_stamp(directory)
     if stamp is None:
-        args._marker_stamp_mismatch = "missing"
+        args.markers = str(table)
         return
     if stamp.get("names_sha256") != names_sha256(graph.names):
         args._marker_stamp_mismatch = "different"
@@ -510,7 +515,7 @@ def train(args: argparse.Namespace):
         raise MacoError(
             "MACO needs at least one marker family on two or more contigs "
             f"in the contact graph. {marker_path} has none. "
-            "A family found on only one contig does not enter the charge."
+            "A marker found on only one contig identifies no second genome and is omitted."
         )
     if not getattr(args, "_markers_logged", False):
         log_title("Markers")
@@ -526,14 +531,14 @@ def train(args: argparse.Namespace):
     marked = marker_mean_rows(n_nodes, copies)
     T, tnf_stats = load_canonical_4mer(contigs, fasta, mean_rows=marked)
     log_title("Composition")
-    log_field("Canonical 4-mer", f"{int(tnf_stats['tnf_dim'])} dimensions")
+    log_field("Tetramer features", f"{int(tnf_stats['tnf_dim'])} dimensions")
     log_field(
         "Contigs matched",
         f"{fmt_int(tnf_stats['tnf_n_matched'])} / {fmt_int(n_nodes)}",
     )
     log_field("Sequence", f"{fmt_int(tnf_stats['tnf_bases'])} bp")
-    log_field("Z-score mean", f"{fmt_int(tnf_stats['tnf_mean_rows'])} marker contigs")
-    log_field("Z-score standard deviation", f"all {fmt_int(n_nodes)} contigs")
+    log_field("Centering contigs", f"{fmt_int(tnf_stats['tnf_mean_rows'])} marker-carrying contigs")
+    log_field("Scaling", f"all {fmt_int(n_nodes)} contigs")
     if int(tnf_stats["tnf_n_empty"]):
         log_field("Contigs without a 4-mer", fmt_int(tnf_stats["tnf_n_empty"]))
     result = maco_score(
@@ -776,7 +781,7 @@ def _add_shared(p: argparse.ArgumentParser) -> None:
                         "With --simulation, this is simulation_data/ont or "
                         "simulation_data/pacbio.")
     p.add_argument("--fasta", default=None,
-                   help="Assembly FASTA for the canonical 136-d 4mer. Auto-detected if omitted.")
+                   help="Assembly FASTA for the 136 tetramer features. Auto-detected if omitted.")
     p.add_argument("--markers", default=None,
                    help="markers.tsv (marker_id, contig). Auto-detected if omitted.")
     p.add_argument("--seed", type=int, default=42)
@@ -786,14 +791,14 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
             "MACO: marker- and composition-aware normalization of "
-            "metagenomic Hi-C. Degree normalization, marker charge, and "
-            "the canonical 136-d 4-mer cube."
+            "metagenomic Hi-C. Degree-normalized contacts, marker "
+            "conflicts, and tetranucleotide agreement."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check", help="Run the algebraic self-checks")
+    sub.add_parser("check", help="Check the tetramer features and the contact weight")
 
     p_prepare = sub.add_parser(
         "prepare",
@@ -861,7 +866,7 @@ def main() -> None:
         log_note("Self-check of the contact normalization")
         try:
             _check_tetra()
-            log_field("Canonical 4-mer", "ok")
+            log_field("Tetramer features", "ok")
             self_check()
             log_field("Contact weight", "ok")
         except AssertionError as exc:
