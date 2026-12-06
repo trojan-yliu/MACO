@@ -6,16 +6,16 @@ MACO turns unique-mapped, undirected Hi-C counts into one weight for
 contig binning. The degree of a contig is the number of read pairs
 that link it to any other contig, and the degree-normalized contact
 is Z = n / sqrt(k_i k_j). Single-copy markers then give the expected
-number of conflicts C. A marker-carrying contig is assigned to itself,
-and any other contig is assigned to the copy that one step on Z is
-most likely to reach. Tetranucleotide agreement is the positive cube
-of the cosine of the 136 tetramer vectors. The composition exponent
-c places that agreement on the robust scale of the marker-adjusted
-strengths. The ligation support t is the larger of the shared-partner
-support and the direct support 1 - exp(-Z). The weight is
-w = Z * exp(-C + t*c) when Z > 0 and -C + t*c > 0, and 0 otherwise.
-The counted graph stays in memory. The degree-normalized contacts and
-the weight are the two files written by normalization.
+number of conflicts c. A carrier is assigned to itself, and any other
+contig is assigned to the carrier that one step on Z is most likely
+to reach. The marker-adjusted strength is M = Z exp(-c). Tetranucleotide
+agreement is u = max(s, 0)^3, and the composition term t places that
+agreement on the robust scale of ln M. The ligation support theta is
+the larger of the shared-partner support and the direct support
+1 - exp(-Z). The weight is w = Z exp(theta*t - c) when Z > 0 and
+theta*t > c, and 0 otherwise. The counted graph stays in memory. The
+degree-normalized contacts and the weight are the two files written
+by normalization.
 
 Commands:
 
@@ -547,9 +547,9 @@ def train(args: argparse.Namespace):
         seed=int(getattr(args, "seed", 42)), log=print,
     )
     n_edges = int(pairs_i.size)
-    if int(result.z.size) != n_edges:
+    if int(result.w.size) != n_edges:
         raise RuntimeError(
-            f"score length {int(result.z.size)} != edge list {n_edges}"
+            f"score length {int(result.w.size)} != edge list {n_edges}"
         )
     extras = {
         "engine": ENGINE_MACO,
@@ -562,11 +562,11 @@ def train(args: argparse.Namespace):
     }
     fit = MacoFit(
         n_unique=n_unique,
-        score=result.z,
+        w=result.w,
         k=result.k,
         d_node=result.d_node,
-        z_sn=result.z_sn,
-        coll=result.coll,
+        z=result.z,
+        c=result.c,
         s_tnf=result.s_tnf,
         contig_len=contig_len,
         extras=extras,
