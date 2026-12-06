@@ -31,6 +31,7 @@ Steps:
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 import numpy as np
@@ -100,7 +101,62 @@ def _candidate_references(references, bam_lengths, fasta_len: dict[str, int], mi
     return names, lengths, ref_to_local, n_short, n_missing
 
 
-def _count_pairs(reads, ref_to_local: np.ndarray, n: int, min_mapq: int, min_match: int):
+def _fmt_rate(n_seen: int, elapsed: float) -> str:
+    rate = n_seen / elapsed if elapsed > 0.0 else 0.0
+    if rate >= 1_000_000:
+        return f"{rate / 1_000_000:.1f}M/s"
+    if rate >= 1_000:
+        return f"{rate / 1_000:.0f}k/s"
+    return f"{rate:.0f}/s"
+
+
+def _fmt_eta(seconds: float) -> str:
+    remain = max(0, int(seconds + 0.5))
+    hours, rest = divmod(remain, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _draw_alignment_bar(n_seen: int, frac: float, elapsed: float, *, final: bool) -> None:
+    """One line for the BAM scan. ``frac`` is compressed-file progress."""
+    width = 30
+    if final:
+        frac = 1.0
+    known = final or frac > 0.0
+    if known:
+        frac = min(max(float(frac), 0.0), 1.0)
+        filled = int(round(width * frac))
+        bar = "=" * filled + "." * (width - filled)
+        pct = f"{frac * 100:5.1f}%"
+    else:
+        start = (n_seen // 250_000) % width
+        chars = ["."] * width
+        for step in range(6):
+            chars[(start + step) % width] = "="
+        bar = "".join(chars)
+        pct = "     "
+    line = f"  {'Primary alignments':<28}[{bar}]  {pct}  {fmt_int(n_seen)}  {_fmt_rate(n_seen, elapsed)}"
+    if known and not final and 0.02 < frac < 1.0 and elapsed > 0.0:
+        line += f"  ETA {_fmt_eta(elapsed * (1.0 - frac) / frac)}"
+    pad = " " * max(0, 120 - len(line))
+    if final:
+        print(f"\r{line}{pad}\r{line}", flush=True)
+    else:
+        print(f"\r{line}{pad}", end="", flush=True)
+
+
+def _count_pairs(
+    reads,
+    ref_to_local: np.ndarray,
+    n: int,
+    min_mapq: int,
+    min_match: int,
+    progress=None,
+):
     """Count accepted pairs. ``reads`` is in query-name order."""
     within = np.zeros(n, dtype=np.int64)
     max_off = np.zeros(n, dtype=np.int64)
@@ -114,13 +170,15 @@ def _count_pairs(reads, ref_to_local: np.ndarray, n: int, min_mapq: int, min_mat
     pending = _next_primary(iterator)
     while pending is not None:
         n_seen += 1
+        if progress is not None and n_seen % 250_000 == 0:
+            progress(n_seen, False)
         mate = _next_primary(iterator)
         if mate is None:
             n_orphan += 1
             break
         n_seen += 1
-        if n_seen % 2_000_000 == 0:
-            log_field("Primary alignments read", fmt_int(n_seen))
+        if progress is not None and n_seen % 250_000 == 0:
+            progress(n_seen, False)
         if pending.query_name != mate.query_name:
             n_orphan += 1
             pending = mate
@@ -149,6 +207,8 @@ def _count_pairs(reads, ref_to_local: np.ndarray, n: int, min_mapq: int, min_mat
                 max_off[b] = count
             n_inter += 1
         pending = _next_primary(iterator)
+    if progress is not None and n_seen:
+        progress(n_seen, True)
     return within, max_off, edges, n_inter, n_intra, n_poor, n_orphan
 
 
@@ -240,8 +300,26 @@ def build_graph(
                 f"in {fasta_path}. {n_short} are shorter than the cutoff and "
                 f"{n_missing} are absent from the FASTA."
             )
+        bam_bytes = bam_path.stat().st_size
+        started = time.perf_counter()
+        drawn = started
+
+        def _progress(n_seen: int, final: bool) -> None:
+            nonlocal drawn
+            now = time.perf_counter()
+            if not final and now - drawn < 0.5:
+                return
+            drawn = now
+            frac = 1.0 if final else 0.0
+            if not final and bam_bytes > 0:
+                try:
+                    frac = (int(bam.tell()) >> 16) / bam_bytes
+                except (OSError, ValueError, OverflowError):
+                    frac = 0.0
+            _draw_alignment_bar(n_seen, frac, now - started, final=final)
+
         within, max_off, edges, n_inter, n_intra, n_poor, n_orphan = _count_pairs(
-            bam.fetch(until_eof=True), ref_to_local, n, min_mapq, min_match,
+            bam.fetch(until_eof=True), ref_to_local, n, min_mapq, min_match, _progress,
         )
     if n_inter == 0 and n_intra == 0:
         if n_orphan and not n_poor:
