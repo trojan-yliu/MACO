@@ -1267,9 +1267,17 @@ convert_long_bam() {
   rm -f "${partial}" "${dest}"
   mkdir -p "$(dirname "${dest}")"
   if [[ "${use_rq}" -eq 1 ]]; then
-    if ! samtools view --help 2>&1 | grep -q -- '-e '; then
-      die "this samtools cannot filter HiFi rq tags (need samtools >= 1.10). Upgrade it, or pass --no-filter."
-    fi
+    # samtools >= 1.15 prints "-e, --expr". Older builds print "-e STR".
+    # The help is read to the end. grep -q exits at the first hit, samtools
+    # then gets SIGPIPE, and pipefail reports that a working -e is missing.
+    local help
+    help=$(samtools view --help 2>&1 || true)
+    case "${help}" in
+      *"--expr"*|*" -e,"*|*" -e "*) ;;
+      *)
+        die "this samtools cannot filter HiFi rq tags (need samtools >= 1.10). Upgrade it, or pass --no-filter."
+        ;;
+    esac
     set +o pipefail
     n=$(samtools view "${bam}" 2>/dev/null | head -n 200 | grep -c 'rq:f:' || true)
     set -o pipefail
@@ -1291,14 +1299,22 @@ convert_long_bam() {
   gzip_ok "${dest}" || die "BAM conversion did not produce valid gzip: ${dest}"
 }
 
+# The @HD line, after the whole header has been read. awk must not exit
+# on the first hit. Under pipefail that closes the pipe while samtools is
+# still writing @SQ lines, samtools dies with SIGPIPE (exit 141), and the
+# ERR trap deletes a BAM that has already passed quickcheck.
+bam_hd_line() {
+  samtools view -H "$1" | awk '$1=="@HD" && line==""{line=$0} END{if (line != "") print line}'
+}
+
 convert_hic_bam() {
   local bam=$1 r1=$2 r2=$3 single=$4
   mkdir -p "$(dirname "${r1}")"
   rm -f "${r1}" "${r2}" "${single}" "${single}.mate"
   log_info "extracting paired reads from Hi-C BAM: ${bam}"
-  local so
-  so=$(samtools view -H "${bam}" | awk '$1=="@HD"{for(i=1;i<=NF;i++) if($i ~ /^SO:/) print $i; exit}')
-  if [[ "${so}" == "SO:coordinate" ]]; then
+  local hd
+  hd=$(bam_hd_line "${bam}")
+  if [[ "${hd}" == *"SO:coordinate"* ]]; then
     log_warn "${bam} is coordinate-sorted. samtools may use a lot of memory to rebuild pairs. A raw FASTQ pair, or a name-sorted BAM, is safer."
   fi
   samtools fastq -G 0x900 -n \
@@ -1804,8 +1820,8 @@ map_hic() {
   fi
   samtools quickcheck -v "${MAP_PARTIAL}" || die "the Hi-C BAM is truncated. It was removed. Rerun the same command and the mapping step starts again."
   local hd
-  hd=$(samtools view -H "${MAP_PARTIAL}" | awk '$1=="@HD"{print; exit}')
-  [[ "${hd}" == *SO:queryname* ]] || die "the Hi-C BAM is not sorted by query name (${hd}). MACO prepare requires HD-SO:queryname."
+  hd=$(bam_hd_line "${MAP_PARTIAL}")
+  [[ "${hd}" == *SO:queryname* ]] || die "the Hi-C BAM is not sorted by query name (${hd:-no @HD line}). MACO prepare requires HD-SO:queryname."
   mv "${MAP_PARTIAL}" "${bam}"
   MAP_PARTIAL=""
   rm -rf "${SORT_TMP}"
